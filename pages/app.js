@@ -105,6 +105,24 @@
     select.replaceChildren(frag);
   }
 
+  // ---- 이전 시트로 옮겨진 옛 기록 ----
+  function hasOld(src, i) {
+    return Boolean(light.old && light.old[src] && light.old[src].includes(i));
+  }
+
+  // { 종목 순번: 옛 기록 }. 옛 기록이 없는 항목은 내려받지 않는다
+  function getOld(src) {
+    if (!light.old || !light.old[src] || light.old[src].length === 0) return Promise.resolve({});
+    const key = `${src}_old`;
+    if (!colCache[key]) {
+      colCache[key] = fetchJson(`data/${key}.json`).catch((e) => {
+        delete colCache[key];
+        throw e;
+      });
+    }
+    return colCache[key];
+  }
+
   // ---- 메뉴 ----
   function showMenu(menu) {
     state.menu = menu;
@@ -146,7 +164,9 @@
     setStatus('검색 중…');
     let cols;
     try {
-      cols = await Promise.all([...state.scope].map((name) => getCol(SRC_OF[name])));
+      cols = await Promise.all(
+        [...state.scope].map((name) => Promise.all([getCol(SRC_OF[name]), getOld(SRC_OF[name])]))
+      );
     } catch (e) {
       if (seq === resultSeq) setStatus(`데이터를 불러오지 못했습니다: ${e.message}`);
       return;
@@ -157,8 +177,8 @@
     const kwl = kw.toLowerCase();
     const hits = [];
     for (let i = 0; i < light.names.length; i++) {
-      for (const col of cols) {
-        const cell = col[i];
+      for (const [col, old] of cols) {
+        const cell = old[i] ? `${col[i]}\n${old[i]}` : col[i];   // 검색은 옛 기록까지
         if (exact ? exactMatch(cell, kw) : cell.toLowerCase().includes(kwl)) {
           hits.push(i);
           break;
@@ -289,6 +309,7 @@
     if (!indexOf.has(state.selectedStock)) state.selectedStock = light.names[0];
     $('stock-input').value = state.selectedStock;
     $('report-title').textContent = `🔍 ${state.selectedStock} 분석 리포트`;
+    renderThemeChips(light.core[indexOf.get(state.selectedStock)] || '');
     renderTabs();
     renderTabContent();
   }
@@ -312,17 +333,115 @@
     [...wrap.children].forEach((b, i) => b.classList.toggle('active', i === state.tab));
   }
 
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // 코어테마 '1. 반도체90-8' 줄들을 '반도체 90-8' 표시로. 형식이 다른 줄은 그대로 보여준다
+  function renderThemeChips(core) {
+    const chips = core
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const m = line.match(/^\d+\.\s*(.+?)(\d+(?:-\d+)?)\s*(\D.*)?$/);
+        const chip = el('span', 'theme-chip');
+        if (!m) chip.textContent = line;
+        else chip.append(el('span', '', m[1].trim()), el('b', '', m[2]), el('span', 'note', m[3] || ''));
+        return chip;
+      });
+    $('theme-chips').replaceChildren(...chips);
+  }
+
+  // 기사: 'YYMMDD 시황 - 제목1 - 제목2' 줄을 날짜별로 묶는다. 글자는 버리지 않는다
+  function parseDays(text) {
+    const days = [];
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const m = line.match(/^(\d{2})(\d{2})(\d{2})(?:\s+(.*))?$/);
+      if (!m) {   // 날짜 없는 줄은 바로 위 날짜에 붙인다
+        if (!days.length) days.push({ date: '', market: '', titles: [] });
+        days[days.length - 1].titles.push(line);
+        continue;
+      }
+      const parts = (m[4] || '').split(' - ');
+      let market = '';
+      const first = parts[0];
+      const looksLikeMarket = first && first.length <= 20 && !/["'‘’“”…\[\]]/.test(first);
+      if (looksLikeMarket && (parts.length > 1 || !/\s/.test(first))) market = parts.shift();
+      const titles = [];
+      for (const part of parts) {
+        if (!part) continue;
+        if (titles.length && part.length <= 6) titles[titles.length - 1] += ` - ${part}`;   // '- 하락', '- -2.35%'
+        else titles.push(part);
+      }
+      days.push({ date: `20${m[1]}.${m[2]}.${m[3]}`, market, titles });
+    }
+    return days;
+  }
+
+  function renderText(box, src, text) {
+    if (src !== 'article') {
+      box.append(el('div', 'plain', text));
+      return;
+    }
+    for (const day of parseDays(text)) {
+      const section = el('section', 'day');
+      if (day.date || day.market) {
+        const head = el('div', 'day-head');
+        head.append(el('strong', '', day.date));
+        if (day.market) head.append(el('span', 'market', day.market));
+        section.append(head);
+      }
+      if (day.titles.length) {
+        const list = el('ul');
+        list.append(...day.titles.map((title) => el('li', '', title)));
+        section.append(list);
+      }
+      box.append(section);
+    }
+  }
+
   async function renderTabContent() {
     const seq = ++tabSeq;
     const box = $('tab-content');
     box.textContent = '불러오는 중…';
+    const src = TABS[state.tab][1];
+    const i = indexOf.get(state.selectedStock);
     try {
-      const col = await getCol(TABS[state.tab][1]);
+      const col = await getCol(src);
       if (seq !== tabSeq) return;
-      box.textContent = (col[indexOf.get(state.selectedStock)] || '').trim() || '정보 없음';
+      const text = (col[i] || '').trim();
+      box.textContent = '';
+      if (text) renderText(box, src, text);
+      if (hasOld(src, i)) box.append(oldButton(box, src, i, seq));   // 옛 기록은 접어 둔다
+      else if (!text) box.textContent = '정보 없음';
     } catch (e) {
       if (seq === tabSeq) box.textContent = `데이터를 불러오지 못했습니다: ${e.message}`;
     }
+  }
+
+  function oldButton(box, src, i, seq) {
+    const button = el('button', 'more-old', '이전 기록 더 보기');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      button.textContent = '불러오는 중…';
+      try {
+        const old = await getOld(src);
+        if (seq !== tabSeq) return;
+        button.remove();
+        box.append(el('div', 'old-sep', '이전 기록'));
+        renderText(box, src, old[i] || '');
+      } catch (e) {
+        button.disabled = false;
+        button.textContent = `다시 시도 (${e.message})`;
+      }
+    });
+    return button;
   }
 
   // ---- 초기화 ----

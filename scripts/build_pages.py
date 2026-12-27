@@ -24,6 +24,9 @@ NAME_COL = "종목명"
 LIGHT = {"core": "코어테마", "all": "전체테마", "leader": "대장이력"}
 HEAVY = {"article": "기사", "keyword": "키워드요약", "body": "기사본문", "kswing": "K스윙 정리"}
 MIN_ROWS = 100
+# 한 칸(32,767자)이 차면 옛 기록이 옮겨지는 시트. 첫 번째 시트의 같은 종목 뒤에 이어 보여준다
+OLD_SHEET = "종목히스토리_이전"
+OLD = {"article": "기사", "body": "기사본문"}
 
 
 def clean(value) -> str:
@@ -52,11 +55,35 @@ def write_json(path: Path, payload) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
 
+def read_old(book: pd.ExcelFile, names: list[str]) -> dict[str, dict[str, str]]:
+    """{JSON 키: {종목 순번: 옮겨진 옛 기록}}. 권 번호가 클수록 최신이라 위에 둔다"""
+    out: dict[str, dict[str, str]] = {key: {} for key in OLD}
+    if OLD_SHEET not in book.sheet_names:
+        return out
+    old = book.parse(OLD_SHEET)
+    missing = [c for c in ["권", NAME_COL, *OLD.values()] if c not in old.columns]
+    if missing:
+        sys.exit(f"[build_pages] {OLD_SHEET} 시트에 필요한 컬럼이 없음: {missing}")
+    index = {name: str(i) for i, name in enumerate(names)}
+    for _, row in old.sort_values("권", ascending=False).iterrows():
+        name = clean(row[NAME_COL]).strip()
+        if name not in index:
+            print(f"[build_pages] 주의: {OLD_SHEET}의 '{name}'이 첫 시트에 없음(이름이 바뀌었는지 확인)")
+            continue
+        for key, col in OLD.items():
+            text = clean(row[col])
+            if text:
+                i = index[name]
+                out[key][i] = f"{out[key][i]}\n{text}" if i in out[key] else text
+    return out
+
+
 def main() -> None:
     if not XLSX.exists():
         sys.exit(f"[build_pages] 엑셀 없음: {XLSX}")
 
-    df = pd.read_excel(XLSX, engine="openpyxl")
+    book = pd.ExcelFile(XLSX, engine="openpyxl")
+    df = book.parse(0)
     needed = [NAME_COL, *LIGHT.values(), *HEAVY.values()]
     missing = [c for c in needed if c not in df.columns]
     if missing:
@@ -77,7 +104,11 @@ def main() -> None:
     light = {"built": datetime.now(kst).strftime("%Y-%m-%d %H:%M KST"), "names": df[NAME_COL].tolist()}
     for key, col in LIGHT.items():
         light[key] = [clean(v) for v in df[col]]
+    old = read_old(book, light["names"])
+    light["old"] = {key: [int(i) for i in rows] for key, rows in old.items()}  # 옛 기록이 있는 종목 순번
     write_json(data_dir / "light.json", light)
+    for key, rows in old.items():
+        write_json(data_dir / f"{key}_old.json", rows)
 
     for key, col in HEAVY.items():
         write_json(data_dir / f"{key}.json", [clean(v) for v in df[col]])
